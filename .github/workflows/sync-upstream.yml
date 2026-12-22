@@ -27,5 +27,13 @@ jobs:
           git remote add upstream "$UPSTREAM_URL"
           git fetch upstream main
           git switch main
-          git merge --no-edit upstream/main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo 'Fork main already contains upstream main.'
+            exit 0
+          fi
+          git merge --no-commit --no-ff upstream/main
+          # Keep fork-owned workflows from gaining write access through an
+          # upstream workflow change. Other upstream files still merge normally.
+          git restore --source=HEAD --staged --worktree .github/workflows
+          git commit --no-edit -m 'chore(sync): merge upstream main'
           git push origin main

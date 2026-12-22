@@ -1,5 +1,6 @@
 use std::time::Duration;
 use rustls::pki_types::ServerName;
+use std::net::IpAddr;
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, net::TcpStream, time::timeout};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
@@ -74,7 +75,9 @@ pub(super) type TlsSubscription = UsageSubscription<TlsStream<TcpStream>>;
 
 impl TlsSubscription {
     pub(super) async fn connect_tls(host: &str, port: u16, key: &str, tls: &TlsConnector) -> Result<Self, String> {
-        let name = ServerName::try_from(host.to_owned()).map_err(|_| "Invalid CPA subscription host")?;
+        let name = host.parse::<IpAddr>().map(ServerName::from)
+            .or_else(|_| ServerName::try_from(host.to_owned()))
+            .map_err(|_| "Invalid CPA subscription host")?;
         let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await
             .map_err(|_| "CPA subscription connection timed out")?
             .map_err(|_| "Cannot connect to CPA usage subscription")?;

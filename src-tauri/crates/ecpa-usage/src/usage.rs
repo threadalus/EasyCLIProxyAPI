@@ -970,11 +970,14 @@ async fn collect_external_batch(root: &Path, target: &crate::remote_cpa::Target,
 enum ExternalUsageSource<'a> {
     Queue(&'a crate::remote_cpa::Target),
     Subscription {
+        target: &'a crate::remote_cpa::Target,
         host: &'a str,
         key: &'a str,
         port: u16,
         tls: tokio_rustls::TlsConnector,
         active: Option<Box<resp::TlsSubscription>>,
+        backfill: bool,
+        pending_messages: Vec<String>,
     },
 }
 
@@ -993,9 +996,15 @@ impl<'a> ExternalUsageSource<'a> {
             return Err(INVALID.into());
         }
         let (host, key) = target.usage_subscription_host_and_key().map_err(|_| "Usage subscription requires an HTTPS CPA")?;
-        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        if roots.is_empty() {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
         let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-        Ok(Self::Subscription { host, key, port: PORT, tls: tokio_rustls::TlsConnector::from(std::sync::Arc::new(config)), active: None })
+        Ok(Self::Subscription { target, host, key, port: PORT, tls: tokio_rustls::TlsConnector::from(std::sync::Arc::new(config)), active: None, backfill: true, pending_messages: Vec::new() })
     }
 
     async fn collect(&mut self, app: &crate::runtime::AppHandle, root: &Path, config: &GuiConfigFile, token: &CancellationToken) -> Result<u64, String> {
@@ -1005,7 +1014,12 @@ impl<'a> ExternalUsageSource<'a> {
                 if !token.is_cancelled() { publish_collected_records(app, outcome, "Collecting from selected CPA"); }
                 Ok(delay)
             }
-            Self::Subscription { host, key, port, tls, active } => {
+            Self::Subscription { target, host, key, port, tls, active, backfill, pending_messages } => {
+                if *backfill {
+                    let (outcome, _) = collect_external_batch(root, target, config).await?;
+                    if !token.is_cancelled() { publish_collected_records(app, outcome, "Recovered queued events"); }
+                    *backfill = false;
+                }
                 let sub = match active {
                     Some(sub) => sub,
                     None => {
@@ -1017,14 +1031,33 @@ impl<'a> ExternalUsageSource<'a> {
                         active.insert(Box::new(sub))
                     }
                 };
-                let batch = receive_subscription_batch(sub, token, Duration::from_secs(2), Duration::from_millis(USAGE_SUBSCRIBE_BATCH_WINDOW_MS), USAGE_SUBSCRIBE_BATCH_MAX_MESSAGES).await;
+                let mut batch = receive_subscription_batch(sub, token, Duration::from_secs(2), Duration::from_millis(USAGE_SUBSCRIBE_BATCH_WINDOW_MS), USAGE_SUBSCRIBE_BATCH_MAX_MESSAGES).await;
                 let disconnected = batch.disconnect_error.is_some();
-                if disconnected || batch.cancelled { *active = None; }
+                if disconnected || batch.cancelled {
+                    *active = None;
+                    *backfill = true;
+                }
                 if !batch.messages.is_empty() {
-                    let outcome = persist_raw_usage_messages_from_source(root, "redis_subscribe:usage", batch.messages, config)?;
-                    publish_collected_records(app, outcome, "Collecting live usage from selected CPA");
+                    let messages = std::mem::take(&mut batch.messages);
+                    match persist_raw_usage_messages_from_source(root, "redis_subscribe:usage", messages.clone(), config) {
+                        Ok(outcome) => publish_collected_records(app, outcome, "Collecting live usage from selected CPA"),
+                        Err(error) => {
+                            *pending_messages = messages;
+                            return Err(error);
+                        }
+                    }
                 } else if !disconnected && !batch.cancelled {
                     set_collector_status(app, "collecting", "Subscribed to selected CPA usage", None);
+                }
+                if !pending_messages.is_empty() {
+                    let messages = std::mem::take(pending_messages);
+                    match persist_raw_usage_messages_from_source(root, "redis_subscribe:usage", messages.clone(), config) {
+                        Ok(outcome) => publish_collected_records(app, outcome, "Collecting live usage from selected CPA"),
+                        Err(error) => {
+                            *pending_messages = messages;
+                            return Err(error);
+                        }
+                    }
                 }
                 if disconnected { return Err("Selected CPA usage subscription disconnected".into()); }
                 Ok(0)

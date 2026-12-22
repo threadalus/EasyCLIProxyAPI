@@ -13,6 +13,7 @@ ecpa-runtime = { path = "../ecpa-runtime" }
 reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
+rustls-native-certs = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
