@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../../i18n';
+import { usePrivacyMode } from '../../privacy';
 import { onUsageRecordsUpdated } from '../../services/events';
 import { managementApi } from '../../services/managementApi';
 import { createRefreshScheduler } from '../../services/refreshScheduler';
@@ -28,6 +29,7 @@ function nextWindowExpiryDelayMs(records: readonly UsageRecord[], cooldowns: rea
 
 export function RoutingPanel({ coreReady = true }: { coreReady?: boolean }) {
   const { t } = useI18n();
+  const [privacy] = usePrivacyMode();
   const [paused, setPaused] = useState(false);
   const [records, setRecords] = useState<UsageRecord[]>([]);
   const [cooldowns, setCooldowns] = useState<RoutingCooldown[]>([]);
@@ -49,7 +51,7 @@ export function RoutingPanel({ coreReady = true }: { coreReady?: boolean }) {
     const refresh = async () => {
       if (disposed || !windowActivity.active()) return;
       const [events, creds, collector] = await Promise.allSettled([
-        getUsageEvents({ query: { page: 1, page_size: 200 } }),
+        getUsageEvents({ query: { page: 1, page_size: 200, live_routing: !privacy } }),
         coreReady ? managementApi.get<unknown>('/credentials') : Promise.reject(new Error('Core not running')),
         selectedRemoteEndpoint() ? getUsageCollectorStatus() : Promise.resolve(null),
       ]);
@@ -96,7 +98,7 @@ export function RoutingPanel({ coreReady = true }: { coreReady?: boolean }) {
       stopPolling();
       stopEvents?.();
     };
-  }, [paused, coreReady, t]);
+  }, [paused, coreReady, privacy, t]);
 
   useEffect(() => {
     if (paused) return undefined;

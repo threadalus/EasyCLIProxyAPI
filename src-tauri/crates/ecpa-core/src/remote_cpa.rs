@@ -317,6 +317,13 @@ pub struct Target {
 impl Target {
     pub fn usage_id(&self) -> String { crate::sha256_bytes(self.endpoint.as_str().as_bytes()) }
 
+    pub fn usage_subscription_host_and_key(&self) -> Result<(&str, &str), RemoteError> {
+        if self.endpoint.scheme() != "https" { return Err(RemoteError::InvalidEndpoint); }
+        let host = self.endpoint.host_str().ok_or(RemoteError::InvalidEndpoint)?.trim_matches(['[', ']']);
+        let key = self.auth.to_str().ok().and_then(|s| s.strip_prefix("Bearer ")).ok_or(RemoteError::InvalidKey)?;
+        Ok((host, key))
+    }
+
     pub fn new(endpoint: &str, key: &str) -> Result<Self, RemoteError> {
         let endpoint = parse_endpoint(endpoint)?;
         let key = key.trim();

@@ -1,10 +1,10 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { Monitor } from 'lucide-react';
 import { useI18n } from '../../i18n';
-import { usePrivacyMask } from '../../privacy';
+import { usePrivacyMask, usePrivacyMode } from '../../privacy';
 import type { UsageRecord } from '../../services/usage';
 import {
-  edgeIdOf, groupRoutingRoutes, routingActiveCooldown, routingRecordId, topologyFromLiveView,
+  edgeIdOf, groupRoutingRoutes, routingActiveCooldown, routingDisplayRecords, routingRecordId, topologyFromLiveView,
   type buildLiveRouting, type RoutingTopology, type RoutingTopologyEdge, type RoutingTopologyNode,
 } from '../../services/usageRouting';
 import type { RoutingDisplay, RoutingGroup } from '../../services/usageRoutingView';
@@ -108,7 +108,8 @@ export const RoutingMap = memo(function RoutingMap({ view, topology: passedTopol
   const isReducedMotion = usePrefersReducedMotion();
   const exitMs = isReducedMotion ? 0 : MOTION_ROUTE_EXIT.duration;
 
-  const topology = useMemo(() => passedTopology ?? topologyFromLiveView(view, now), [passedTopology, view, now]);
+  const [privacy] = usePrivacyMode();
+  const topology = useMemo(() => passedTopology ?? topologyFromLiveView(view, now, privacy), [passedTopology, view, now, privacy]);
   const clients = usePresence(topology.clients, nodeKeyOf, exitMs);
   const models = usePresence(topology.models, nodeKeyOf, exitMs);
   const targets = usePresence(topology.targets, nodeKeyOf, exitMs);
@@ -140,8 +141,10 @@ export const RoutingMap = memo(function RoutingMap({ view, topology: passedTopol
     });
   }, [effectiveWidth, clients, models, targets, edges]);
 
-  const laneEndsRef = useRef(new Map<string, readonly [string, string]>());
-  laneEndsRef.current = new Map(edges.map((e) => [e.key, [e.item.from, e.item.to] as const]));
+  const machines = new Set(clients.filter((e) => e.item.clientId === 'machine').map((e) => e.key));
+  const sourceWidth = (id: string) => machines.has(id) ? metrics.machineWidth : metrics.cardWidth;
+  const laneEndsRef = useRef(new Map<string, readonly [string, string, number]>());
+  laneEndsRef.current = new Map(edges.map((e) => [e.key, [e.item.from, e.item.to, sourceWidth(e.item.from)] as const]));
 
   const paint = useCallback((positions: RoutingLayout, shape: RoutingMetrics) => {
     for (const [id, el] of tiles.entries()) {
@@ -153,7 +156,7 @@ export const RoutingMap = memo(function RoutingMap({ view, topology: passedTopol
     for (const [id, path] of lanes.entries()) {
       const ends = laneEndsRef.current.get(id);
       const [from, to] = [ends && positions.get(ends[0]), ends && positions.get(ends[1])];
-      const d = from && to ? laneBetween(from, to, shape) : '';
+      const d = ends && from && to ? laneBetween(from, to, shape, ends[2]) : '';
       if (path.getAttribute('d') !== d) path.setAttribute('d', d);
     }
   }, [tiles, lanes]);
@@ -274,21 +277,24 @@ export const RoutingMap = memo(function RoutingMap({ view, topology: passedTopol
     if (paused || !packets.length || !(width > 0)) return;
     const batchKey = packets.map(routingRecordId).join('|');
     if (!batchKey || batchKey === lastBatchKeyRef.current) return;
+    // Presence mounts a new client's lane one render after its first packet arrives.
+    const mounted = new Set(edges.filter((e) => e.phase !== 'exiting').map((e) => e.key));
+    if (topology.edges.some((e) => !mounted.has(e.id))) return;
     lastBatchKeyRef.current = batchKey;
-    const routes: PacketRoute[] = groupRoutingRoutes(packets).slice().reverse().map((r) => ({
+    const routes: PacketRoute[] = groupRoutingRoutes(routingDisplayRecords(packets, privacy)).slice().reverse().map((r) => ({
       clientId: r.clientId, modelId: r.modelId,
       attempts: r.attempts.map((a) => ({ targetId: a.targetId, latencyMs: a.latencyMs, failed: a.failed })),
     }));
     if (routes.length > 0) playerRef.current?.play(routes);
-  }, [packets, paused, width]);
+  }, [packets, paused, width, privacy, edges, topology.edges]);
 
   return (
     <div className="live-routing-wire live-routing-map" data-testid="routing-map" data-routing-map="">
       <div ref={planeRef} className={`live-routing-plane${metrics.isCompact ? ' live-routing-plane-compact' : ''}`}
-        style={{ height: metrics.planeHeight, '--tile-size': `${metrics.tile}px`, '--card-width': `${metrics.cardWidth}px`, '--card-height': `${metrics.cardHeight}px` } as CSSProperties}>
+        style={{ height: metrics.planeHeight, '--tile-size': `${metrics.tile}px`, '--card-width': `${metrics.cardWidth}px`, '--machine-width': `${metrics.machineWidth}px`, '--card-height': `${metrics.cardHeight}px` } as CSSProperties}>
         <svg className="live-routing-lanes" aria-hidden="true">
           {edges.map(({ key, item, phase }) => {
-            const initialD = isServer && layout.get(item.from) && layout.get(item.to) ? laneBetween(layout.get(item.from)!, layout.get(item.to)!, metrics) : undefined;
+            const initialD = isServer && layout.get(item.from) && layout.get(item.to) ? laneBetween(layout.get(item.from)!, layout.get(item.to)!, metrics, sourceWidth(item.from)) : undefined;
             return <Lane key={key} phase={phase} fromId={item.from} toId={item.to} initialD={initialD} pathRef={lanes.ref(key)} />;
           })}
           <g ref={layerRef} data-testid="routing-packets" />
@@ -346,7 +352,7 @@ const TopologyNode = memo(function TopologyNode({ node, phase, isCompact, now, i
   const failText = isRefusing ? t('ui.liveRouting.failedShort', { count: formatNumber(node.failures) }) : '';
 
   const card = (
-    <div ref={setRef} role="listitem" className={`live-routing-node${isResting ? ' live-routing-node-resting' : ''}`}
+    <div ref={setRef} role="listitem" className={`live-routing-node${isResting ? ' live-routing-node-resting' : ''}${node.clientId === 'machine' ? ' live-routing-machine' : ''}`}
       data-testid={`routing-${node.stage}`} data-node={node.id} data-phase={phase} tabIndex={isCompact ? 0 : undefined}
       style={initialTransform ? { transform: initialTransform } : undefined}>
       <span ref={haloRef} className="live-routing-halo live-routing-card-halo" aria-hidden="true" />

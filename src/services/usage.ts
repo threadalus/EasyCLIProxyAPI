@@ -9,7 +9,7 @@ export const invokeUsage = <T>(command: string, args?: Record<string, unknown>) 
 export type UsageEventPage = { items: UsageRecord[]; total: number; page: number; pageSize: number; totalPages: number };
 export type UsageRecord = {
   id: string; row_id: string; request_id?: string; timestamp: string; latency_ms: number; ttft_ms: number | null;
-  source: string; source_display: string; auth_index?: string; client_agent?: string | null;
+  source: string; source_display: string; auth_index?: string; client_agent?: string | null; routing_machine?: string;
   failed: boolean; canceled: boolean; failure_status: number; failure_body: string;
   provider: string; auth_type?: string; model: string; response_model?: string;
   cost?: { total: number; pricing_model: string } | null;
@@ -22,7 +22,7 @@ export type UsageQuery = {
   start?: string; end?: string; model?: string; provider?: string; source?: string; upstream?: string;
   api_key_hash?: string; failed?: boolean; canceled?: boolean; page?: number; page_size?: number;
 };
-export type UsageEventQuery = UsageQuery;
+export type UsageEventQuery = UsageQuery & { live_routing?: boolean };
 export type CollectorStatus = { state: 'waiting-core' | 'disabled' | 'collecting' | 'error'; message: string; lastCollectedAt: string | null; totalRecords: number };
 export type UsageCategory = { key: string; label: string; requests: number; failures: number; tokens: number };
 export type UsageAnalysis = { models: UsageCategory[]; providers: UsageCategory[]; sources: UsageCategory[]; apiKeys: UsageCategory[]; upstreams?: (UsageCategory & { provider: string })[] };

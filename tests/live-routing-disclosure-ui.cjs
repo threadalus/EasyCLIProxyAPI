@@ -7,6 +7,7 @@ const fixture = `
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider } from '/src/i18n';
+import { usePrivacyMode } from '/src/privacy';
 import { RoutingSnapshot } from '/src/components/routing/RoutingSnapshot';
 import { buildLiveRouting } from '/src/services/usageRouting';
 import '/src/styles/layers.css';
@@ -33,8 +34,11 @@ const record = (id, client, model, provider, authIndex, age, options = {}) => ({
 const r1 = record('r1', 'codex', 'gpt-5.2-codex', 'openai-oauth', 'codex-main.json', 800);
 const r2 = record('r2', 'claude-code', 'claude-sonnet-4-6', 'claude-oauth', 'claude-pro.json', 900, { failed: true, failure_status: 429 });
 const fresh = record('r3', 'codex', 'gpt-5.2-codex', 'openai-oauth', 'codex-main.json', 200);
+const machines = Array.from({ length: 5 }, (_, i) =>
+  record('m' + i, 'other', 'shared', 'openai', 'main', 400, { routing_machine: 'Station-' + i }));
 
 function Fixture() {
+  const [privacy, setPrivacy] = usePrivacyMode();
   const [records, setRecords] = useState([]);
   const [paused, setPaused] = useState(false);
   const [packets, setPackets] = useState([]);
@@ -42,6 +46,9 @@ function Fixture() {
     <div style={{ maxWidth: 980, margin: '24px auto' }}>
       <button onClick={() => { setRecords([r1, r2]); setPackets([]); }}>Load routes</button>
       <button onClick={() => { setRecords([r1, r2, fresh]); setPackets([fresh]); }}>Send live arrival</button>
+      <button onClick={() => setRecords(machines.slice(0, 4))}>Load machines</button>
+      <button onClick={() => { setRecords(machines); setPackets([machines[4]]); }}>Send machine arrival</button>
+      <button onClick={() => setPrivacy(!privacy)}>Toggle privacy</button>
       <RoutingSnapshot
         view={buildLiveRouting(records, [], now)}
         packets={packets}
@@ -149,13 +156,46 @@ createRoot(document.getElementById('root')).render(<I18nProvider><Fixture /></I1
     await page.getByRole('button', { name: 'Pause monitor', exact: true }).click();
     assert.equal(await page.locator('[data-testid="routing-packets"] .live-routing-packet').count(), 0);
 
-    // 5. Compact mobile layout (< 480px) renders icon-only cards with zero horizontal overflow
-    await page.setViewportSize({ width: 390, height: 740 });
-    await page.waitForTimeout(100);
+    await page.getByRole('button', { name: 'Resume monitor', exact: true }).click();
+    await page.getByRole('button', { name: 'Load machines' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="routing-client"]').length === 4);
+    await page.getByRole('button', { name: 'Send machine arrival' }).click();
+    await page.waitForFunction(() => {
+      const fifth = [...document.querySelectorAll('[data-testid="routing-client"]')].find(el => el.textContent.includes('Station-4'));
+      const lane = [...document.querySelectorAll('[data-testid="routing-lane"]')].find(el => el.dataset.from === fifth?.dataset.node);
+      const packet = document.querySelector('.live-routing-packet-head');
+      return packet?.getAttribute('d') && packet.getAttribute('d') === lane?.getAttribute('d');
+    });
+    await page.getByRole('button', { name: 'Pause monitor', exact: true }).click();
+    await page.getByRole('button', { name: 'Toggle privacy' }).click();
+    assert.equal(await page.getByTestId('routing-map').evaluate(map => map.outerHTML.includes('Station-')), false);
+    await page.getByText('Other client', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Toggle privacy' }).click();
+    await page.getByText('Station-4', { exact: true }).waitFor();
+
+    // Both narrow layouts need distinct machine labels and lanes docked to their cards.
+    for (const width of [530, 390]) {
+      await page.setViewportSize({ width, height: 740 });
+      await page.waitForFunction(() => {
+        const map = document.querySelector('.live-routing-plane');
+        const plane = map.getBoundingClientRect();
+        if (map.classList.contains('live-routing-plane-compact') !== (plane.width < 480)) return false;
+        if (map.querySelector('[data-testid="routing-target"]').getBoundingClientRect().right > plane.right) return false;
+        const lanes = [...document.querySelectorAll('[data-testid="routing-lane"]')];
+        const cards = [...document.querySelectorAll('[data-testid="routing-client"]')];
+        return cards.length === 5 && cards.every(card => {
+          const name = card.querySelector('.live-routing-row-name');
+          const lane = lanes.find(path => path.dataset.from === card.dataset.node);
+          const start = lane.getPointAtLength(0);
+          return name.clientWidth >= name.scrollWidth && name.clientWidth > 1
+            && Math.abs(start.x - (card.getBoundingClientRect().right - plane.left)) < 1;
+        });
+      });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    }
     assert.equal(await page.locator('.live-routing-plane-compact').count(), 1);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.deepEqual(errors, []);
-    console.log('PASS: fixed-height empty state, 3-column topology S-curve geometry, travelling light strokes, pause control, and compact layout.');
+    console.log('PASS: routing geometry, fifth machine arrival and packet, paused privacy toggle, and compact layout.');
   } finally {
     await browser?.close();
     await server.close();

@@ -6,6 +6,7 @@ import { usageProviderDetails } from './usageProvider';
 
 export const ROUTING_WINDOW_MS = 60_000;
 export const MAX_DRAWN_PER_STAGE = 4;
+const MAX_DRAWN_MACHINES = 5;
 export const MAX_DRAWN_MODELS = MAX_DRAWN_PER_STAGE;
 export const MAX_DRAWN_TARGETS = MAX_DRAWN_PER_STAGE;
 
@@ -19,7 +20,7 @@ export type RoutingStage = 'client' | 'model' | 'target';
 export interface RoutingFlowAttempt { record: UsageRecord; targetId: string; latencyMs: number; failed: boolean }
 export interface RoutingFlowRoute { key: string; requestId?: string; clientId: string; modelId: string; attempts: RoutingFlowAttempt[]; finishedAtMs: number; isFailed: boolean; isRerouted: boolean }
 export interface RoutingTopologyNode {
-  id: string; stage: RoutingStage; name: string; meta: string; iconHint: string; clientId?: ClientAgent['id'];
+  id: string; stage: RoutingStage; name: string; meta: string; iconHint: string; clientId?: ClientAgent['id'] | 'machine';
   sortKey: string; count: number; failures: number; latencyMs: number; lastAtMs: number; cooldown?: RoutingCooldown;
 }
 export interface RoutingTopologyEdge { id: string; from: string; to: string; count: number }
@@ -35,8 +36,10 @@ export const routingCallModel = (r: Pick<UsageRecord, 'alias' | 'model'>) => r.a
 export const routingModelId = (r: Pick<UsageRecord, 'alias' | 'model'>) => `model:${routingCallModel(r)}`;
 export const routingTargetId = (r: Pick<UsageRecord, 'auth_index' | 'provider' | 'source_display'>) =>
   r.auth_index?.trim() ? `auth:${r.auth_index.trim()}` : `provider:${JSON.stringify([r.provider, r.source_display || ''])}`;
-export const routingClientId = (r: Pick<UsageRecord, 'client_agent'>) => `client:${usageClientAgent(r).id}`;
-export const routingAgentId = (r: Pick<UsageRecord, 'client_agent'>) => `agent:${usageClientAgent(r).id}`;
+type RoutingSource = Pick<UsageRecord, 'client_agent' | 'routing_machine'>;
+const routingSourceId = (r: RoutingSource) => r.routing_machine ? `machine:${r.routing_machine}` : usageClientAgent(r).id;
+export const routingClientId = (r: RoutingSource) => `client:${routingSourceId(r)}`;
+export const routingAgentId = (r: RoutingSource) => `agent:${routingSourceId(r)}`;
 export const routingDestinationId = (r: UsageRecord) => `route:${JSON.stringify([routingAgentId(r), routingModelId(r), r.provider || '', routingTargetId(r)])}`;
 export const routingFinishedAt = (r: UsageRecord) => Date.parse(r.timestamp) + Math.max(0, r.latency_ms || 0);
 export const edgeIdOf = (from: string, to: string) => JSON.stringify([from, to]);
@@ -92,7 +95,7 @@ export function buildLiveRouting(records: UsageRecord[], cooldowns: RoutingCoold
   for (const r of recent) {
     const [agentId, targetId, credentialId] = [routingAgentId(r), routingDestinationId(r), routingTargetId(r)];
     const [cred, cooldown, client] = [inventory.get(credentialId), cooling.get(credentialId), usageClientAgent(r)];
-    const agent = agents.get(agentId) ?? { ...blank(agentId, client.name || ''), client };
+    const agent = agents.get(agentId) ?? { ...blank(agentId, r.routing_machine || client.name || ''), client };
     const target = targets.get(targetId) ?? {
       ...blank(targetId, cred?.name || r.source_display || cooldown?.name || r.provider || '—'),
       agentId, model: routingCallModel(r), routeProvider: r.provider || '', credentialId,
@@ -153,7 +156,8 @@ export function groupRoutingRoutes(records: readonly UsageRecord[]): RoutingFlow
   for (const r of records) {
     if (r.canceled) continue;
     const reqId = r.request_id?.trim();
-    const key = reqId ? `req:${reqId}` : `rec:${routingRecordId(r)}`;
+    const key = !reqId ? `rec:${routingRecordId(r)}` : r.routing_machine
+      ? `machine-req:${JSON.stringify([r.routing_machine, reqId])}` : `req:${reqId}`;
     const list = groups.get(key);
     if (list) list.push(r); else groups.set(key, [r]);
   }
@@ -229,10 +233,12 @@ export function buildRoutingTopology(
     const first = route.attempts[0].record;
     const last = route.attempts[route.attempts.length - 1].record;
     const routeLatency = Math.max(0, last.latency_ms || 0);
-    const client = usageClientAgent(first);
+    const client = first.routing_machine
+      ? { id: 'machine' as const, name: first.routing_machine, icon: '' }
+      : usageClientAgent(first);
     bumpTally(clientMap, route.clientId, routeLatency, route.isFailed, route.finishedAtMs, () => ({
       id: route.clientId, stage: 'client', name: client.name || '', meta: '', iconHint: client.icon || '', clientId: client.id,
-      sortKey: client.id, count: 1, failures: route.isFailed ? 1 : 0, latencyMs: Math.round(routeLatency), lastAtMs: route.finishedAtMs,
+      sortKey: routingSourceId(first), count: 1, failures: route.isFailed ? 1 : 0, latencyMs: Math.round(routeLatency), lastAtMs: route.finishedAtMs,
     }));
 
     const callModel = routingCallModel(last);
@@ -263,11 +269,15 @@ export function buildRoutingTopology(
     }
   }
 
-  const pickDrawn = (map: Map<string, Tally>, isPinned: (n: RoutingTopologyNode) => boolean = () => false) => {
+  const pickDrawn = (map: Map<string, Tally>, isPinned: (n: RoutingTopologyNode) => boolean = () => false, limit = MAX_DRAWN_PER_STAGE) => {
     const all = [...map.values()].map((e) => e.node).sort((a, b) => b.count - a.count || b.lastAtMs - a.lastAtMs);
-    return [...all.filter(isPinned), ...all.filter((n) => !isPinned(n))].slice(0, MAX_DRAWN_PER_STAGE);
+    return [...all.filter(isPinned), ...all.filter((n) => !isPinned(n))].slice(0, limit);
   };
-  const [drawnClients, drawnModels, drawnTargets] = [pickDrawn(clientMap), pickDrawn(modelMap), pickDrawn(targetMap, (n) => Boolean(n.cooldown))];
+  const machineCount = [...clientMap.values()].filter(({ node }) => node.clientId === 'machine').length;
+  const clientLimit = Math.max(MAX_DRAWN_PER_STAGE, Math.min(MAX_DRAWN_MACHINES, machineCount));
+  const drawnClients = pickDrawn(clientMap, (n) => n.clientId === 'machine', clientLimit);
+  const drawnModels = pickDrawn(modelMap);
+  const drawnTargets = pickDrawn(targetMap, (n) => Boolean(n.cooldown));
   const isDrawn = new Set([...drawnClients, ...drawnModels, ...drawnTargets].map((n) => n.id));
   const edges = [...edgeMap.values()].filter((e) => isDrawn.has(e.from) && isDrawn.has(e.to));
   const [clients, models, targets] = orderColumns([drawnClients, drawnModels, drawnTargets], edges);
@@ -286,7 +296,11 @@ export function formatRoutingCooldownShort(seconds: number): { value: number; un
   return minutes < 120 ? { value: minutes, unit: 'min' } : { value: Math.ceil(minutes / 60), unit: 'h' };
 }
 
-export function topologyFromLiveView(view: ReturnType<typeof buildLiveRouting>, now: number): RoutingTopology {
+export function routingDisplayRecords(records: UsageRecord[], privacy: boolean): UsageRecord[] {
+  return privacy ? records.map((r) => r.routing_machine ? { ...r, routing_machine: undefined } : r) : records;
+}
+
+export function topologyFromLiveView(view: ReturnType<typeof buildLiveRouting>, now: number, privacy = false): RoutingTopology {
   const cooldownMap = new Map<string, RoutingCooldown>();
   const credMap = new Map<string, RoutingCredential>();
   for (const t of view.targets) {
@@ -295,5 +309,5 @@ export function topologyFromLiveView(view: ReturnType<typeof buildLiveRouting>, 
       credMap.set(t.credentialId, { id: t.credentialId, name: t.name, provider: t.provider || '', disabled: false, unavailable: false });
     }
   }
-  return buildRoutingTopology(view.records, [...cooldownMap.values()], now, [...credMap.values()]);
+  return buildRoutingTopology(routingDisplayRecords(view.records, privacy), [...cooldownMap.values()], now, [...credMap.values()]);
 }
