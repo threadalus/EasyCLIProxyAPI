@@ -2,6 +2,7 @@ mod client_agent;
 mod pricing;
 mod resp;
 mod rollups;
+mod routing_machines;
 mod sources;
 mod token;
 
@@ -220,6 +221,7 @@ pub(crate) struct UsageRecord {
     #[serde(default)] alias: String,
     #[serde(default, skip_serializing)] client_ip: Option<String>,
     #[serde(default, skip_serializing)] x_forwarded_for: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")] routing_machine: Option<String>,
     #[serde(default, rename(serialize = "client_agent"), alias = "client_agent", skip_serializing_if = "Option::is_none", serialize_with = "client_agent::serialize", deserialize_with = "client_agent::deserialize")]
     user_agent: Option<String>,
     #[serde(default)] reasoning_effort: String, #[serde(default)] service_tier: String, #[serde(default)] response_service_tier: String,
@@ -240,6 +242,7 @@ struct LegacyUsageRecordsFile { schema_version: u8, records: Vec<UsageRecord> }
 
 #[derive(Clone, Default, Deserialize)]
 pub(crate) struct UsageQuery {
+    #[serde(default)] live_routing: bool,
     #[serde(default)] quota_completion_window: bool,
     #[serde(default)] speed_mode: Option<String>, #[serde(default)] start: Option<String>, #[serde(default)] end: Option<String>,
     #[serde(default)] model: Option<String>, #[serde(default)] provider: Option<String>, #[serde(default)] source: Option<String>,
@@ -964,36 +967,121 @@ async fn collect_external_batch(root: &Path, target: &crate::remote_cpa::Target,
     Ok((persist_queue_items_from_source(root, HTTP_USAGE_QUEUE_SOURCE, batch, config)?, delay))
 }
 
+enum ExternalUsageSource<'a> {
+    Queue(&'a crate::remote_cpa::Target),
+    Subscription {
+        host: &'a str,
+        key: &'a str,
+        port: u16,
+        tls: tokio_rustls::TlsConnector,
+        active: Option<Box<resp::TlsSubscription>>,
+    },
+}
+
+impl<'a> ExternalUsageSource<'a> {
+    fn selected(root: &Path, target: &'a crate::remote_cpa::Target) -> Result<Self, String> {
+        const PORT: u16 = 8318;
+        const INVALID: &str = "Expected 8318 in routing-subscription-port";
+        let path = root.join("routing-subscription-port");
+        // Only an absent marker allows destructive pulls. Pin the decision until reselection.
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Queue(target)),
+            Ok(meta) if meta.is_file() && meta.len() <= 32 => (),
+            _ => return Err(INVALID.into()),
+        }
+        if fs::read_to_string(path).map_err(|_| INVALID)?.trim() != PORT.to_string() {
+            return Err(INVALID.into());
+        }
+        let (host, key) = target.usage_subscription_host_and_key().map_err(|_| "Usage subscription requires an HTTPS CPA")?;
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        Ok(Self::Subscription { host, key, port: PORT, tls: tokio_rustls::TlsConnector::from(std::sync::Arc::new(config)), active: None })
+    }
+
+    async fn collect(&mut self, app: &crate::runtime::AppHandle, root: &Path, config: &GuiConfigFile, token: &CancellationToken) -> Result<u64, String> {
+        match self {
+            Self::Queue(target) => {
+                let (outcome, delay) = collect_external_batch(root, target, config).await?;
+                if !token.is_cancelled() { publish_collected_records(app, outcome, "Collecting from selected CPA"); }
+                Ok(delay)
+            }
+            Self::Subscription { host, key, port, tls, active } => {
+                let sub = match active {
+                    Some(sub) => sub,
+                    None => {
+                        let sub = tokio::select! {
+                            _ = token.cancelled() => return Ok(0),
+                            result = resp::TlsSubscription::connect_tls(host, *port, key, tls) => result?,
+                        };
+                        set_collector_status(app, "collecting", "Subscribed to selected CPA usage", None);
+                        active.insert(Box::new(sub))
+                    }
+                };
+                let batch = receive_subscription_batch(sub, token, Duration::from_secs(2), Duration::from_millis(USAGE_SUBSCRIBE_BATCH_WINDOW_MS), USAGE_SUBSCRIBE_BATCH_MAX_MESSAGES).await;
+                let disconnected = batch.disconnect_error.is_some();
+                if disconnected || batch.cancelled { *active = None; }
+                if !batch.messages.is_empty() {
+                    let outcome = persist_raw_usage_messages_from_source(root, "redis_subscribe:usage", batch.messages, config)?;
+                    publish_collected_records(app, outcome, "Collecting live usage from selected CPA");
+                } else if !disconnected && !batch.cancelled {
+                    set_collector_status(app, "collecting", "Subscribed to selected CPA usage", None);
+                }
+                if disconnected { return Err("Selected CPA usage subscription disconnected".into()); }
+                Ok(0)
+            }
+        }
+    }
+}
+
 async fn collect_external(app: &crate::runtime::AppHandle, target: &crate::remote_cpa::Target, token: CancellationToken) {
     let root = match usage_root_dir() { Ok(r) => r, Err(e) => return set_collector_error(app, e) };
+    let source = match ExternalUsageSource::selected(&root, target) { Ok(s) => s, Err(e) => return set_collector_error(app, e) };
+    run_external_collector(app, &root, source, token, async || {
+        let resp = target.request(reqwest::Method::GET, "config/observability/usage/usage-statistics-enabled").map_err(|_| "Invalid usage endpoint")?
+            .send().await.map_err(|_| "Cannot reach selected CPA")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if resp.json::<Value>().await.ok().is_some_and(|b| b["error"] == "not_found") { return Ok(false); }
+            return Err("Usage settings API unavailable on this CPA".into());
+        }
+        resp.error_for_status().map_err(|e| format!("Usage settings: HTTP {:?}", e.status()))?.json::<bool>().await.map_err(|_| "Invalid usage setting".into())
+    }).await;
+}
+
+async fn run_external_collector(
+    app: &crate::runtime::AppHandle, root: &Path, mut source: ExternalUsageSource<'_>,
+    token: CancellationToken, usage_enabled: impl AsyncFn() -> Result<bool, String>,
+) {
+    let mut retry = 1;
     let config = GuiConfigFile::default();
     let (mut housekeeping, mut check_enabled, mut enabled) = (tokio::time::Instant::now(), tokio::time::Instant::now(), true);
     while !token.is_cancelled() {
         let res: Result<u64, String> = async {
             if tokio::time::Instant::now() >= housekeeping {
-                let rec = with_usage_database_at(&root, |c| { let o = process_usage_inbox(c, &config)?; cleanup_usage_inbox(c, Local::now())?; Ok(o) })?;
+                let rec = with_usage_database_at(root, |c| { let o = process_usage_inbox(c, &config)?; cleanup_usage_inbox(c, Local::now())?; Ok(o) })?;
                 if rec.inserted > 0 { publish_collected_records(app, rec, "Recovered queued events"); }
                 housekeeping = tokio::time::Instant::now() + Duration::from_secs(3600);
             }
             if tokio::time::Instant::now() >= check_enabled {
-                let resp = target.request(reqwest::Method::GET, "config/observability/usage/usage-statistics-enabled").map_err(|_| "Invalid usage endpoint")?
-                    .send().await.map_err(|_| "Cannot reach selected CPA")?;
-                enabled = if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    if resp.json::<Value>().await.ok().is_some_and(|b| b["error"] == "not_found") { false }
-                    else { return Err("Usage settings API unavailable on this CPA".into()); }
-                } else {
-                    resp.error_for_status().map_err(|e| format!("Usage settings: HTTP {:?}", e.status()))?.json::<bool>().await.map_err(|_| "Invalid usage setting")?
+                enabled = tokio::select! {
+                    _ = token.cancelled() => return Ok(0),
+                    result = usage_enabled() => result?,
                 };
                 check_enabled = tokio::time::Instant::now() + Duration::from_secs(10);
             }
-            if !enabled { set_collector_status(app, "disabled", "Usage statistics disabled on selected CPA", None); return Ok(3); }
+            if !enabled {
+                if let ExternalUsageSource::Subscription { active, .. } = &mut source { *active = None; }
+                set_collector_status(app, "disabled", "Usage statistics disabled on selected CPA", None);
+                return Ok(3);
+            }
             if token.is_cancelled() { return Ok(0); }
-            let (outcome, delay) = collect_external_batch(&root, target, &config).await?;
-            if !token.is_cancelled() { publish_collected_records(app, outcome, "Collecting from selected CPA"); }
-            Ok(delay)
+            source.collect(app, root, &config, &token).await
         }.await;
-        let delay = res.unwrap_or_else(|e| { if !token.is_cancelled() { set_collector_error(app, e); } 5 });
-        wait_or_cancel(&token, delay).await;
+        if token.is_cancelled() { return; }
+        match res {
+            Ok(delay) => { retry = 1; if delay > 0 { wait_or_cancel(&token, delay).await; } }
+            Err(e) if matches!(source, ExternalUsageSource::Subscription { .. }) => backoff_error(app, &token, &mut retry, e).await,
+            Err(e) => { set_collector_error(app, e); wait_or_cancel(&token, 5).await; }
+        }
     }
 }
 
@@ -1103,8 +1191,8 @@ async fn usage_collector_loop(app: crate::runtime::AppHandle, token: Cancellatio
 
 struct SubscriptionBatch { messages: Vec<String>, received_any: bool, disconnect_error: Option<String>, cancelled: bool }
 
-async fn receive_subscription_batch(
-    sub: &mut UsageSubscription, token: &CancellationToken, idle_timeout: Duration, window: Duration, max_messages: usize,
+async fn receive_subscription_batch<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    sub: &mut UsageSubscription<S>, token: &CancellationToken, idle_timeout: Duration, window: Duration, max_messages: usize,
 ) -> SubscriptionBatch {
     let first = tokio::select! {
         _ = token.cancelled() => return SubscriptionBatch { messages: Vec::new(), received_any: false, disconnect_error: None, cancelled: true },
@@ -1366,6 +1454,7 @@ fn normalize_usage_record(value: Value, config: &GuiConfigFile) -> Result<UsageR
         response_model: first_string(o, &["response_model", "responseModel"]).unwrap_or_default(), cost: None,
         alias: first_string(o, &["alias", "requested_model", "requestedModel"]).unwrap_or_default(),
         client_ip: string_field(o, "client_ip"), x_forwarded_for: string_field(o, "x_forwarded_for"), user_agent: string_field(o, "user_agent"),
+        routing_machine: None,
         reasoning_effort: string_field(o, "reasoning_effort").unwrap_or_default(), service_tier: string_field(o, "service_tier").unwrap_or_default(),
         response_service_tier: string_field(o, "response_service_tier").unwrap_or_default(), executor_type, endpoint, auth_type, api_key_hash,
         api_key_display: mask_api_key(&api_key), api_key_remark, request_id,
@@ -1715,6 +1804,7 @@ fn load_usage_events_with_notes(conn: &Connection, query: &UsageQuery, config: &
     let mut vals = f.params;
     vals.extend([SqlValue::Integer(page_size as i64), SqlValue::Integer(offset.min(i64::MAX as usize) as i64)]);
     let mut items = query_vec(conn, &sql, params_from_iter(vals.iter()), "Failed to read SQLite usage events", usage_record_from_row)?;
+    if query.live_routing { routing_machines::apply(conn, &mut items); }
     let (prices, current_keys) = (load_model_price_index(conn)?, usage_api_key_labels(config));
     let configured: HashSet<&str> = config.api_keys.iter().map(|e| e.key.as_str()).collect();
     let mut hashes = HashMap::<String, String>::new();
@@ -1741,6 +1831,7 @@ fn usage_record_from_row(r: &Row<'_>) -> rusqlite::Result<UsageRecord> {
         failure_status: r.get::<_, i64>(34)?.clamp(0, u16::MAX as i64) as u16, failure_body: r.get(35)?,
         provider: r.get(7)?, api_group_key: r.get(20)?, model: r.get(8)?, response_model: r.get(37)?,
         cost: None, alias: r.get(9)?, client_ip: r.get(21)?, x_forwarded_for: r.get(22)?, user_agent: r.get(23)?,
+        routing_machine: None,
         reasoning_effort: r.get(10)?, service_tier: r.get(11)?, response_service_tier: r.get(12)?,
         executor_type: r.get(13)?, endpoint: r.get(14)?, auth_type: r.get(15)?,
         api_key_hash: r.get(16)?, api_key_display: r.get(17)?, api_key_remark: r.get(18)?, request_id: r.get(19)?,

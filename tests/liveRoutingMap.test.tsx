@@ -75,6 +75,60 @@ const encoded = (value: string) =>
   value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll("'", '&#x27;');
 
 describe('live route map (client, model and credential topology)', () => {
+  it('keeps five machines using one model separate through retries, packet lanes and paused rendering', () => {
+    const names = ['Atlas', 'Birch', 'Cedar', 'Drift', 'Elm'];
+    const machines = names.map((routing_machine, i) =>
+      request(String(i), { routing_machine, client_agent: 'other', request_id: 'same' }));
+    const retry = request('fail', {
+      routing_machine: 'Atlas', client_agent: 'other', request_id: 'same', failed: true,
+      auth_index: 'first', timestamp: new Date(now - 4000).toISOString(),
+    });
+    const records = [...machines, retry, request('another-app', { routing_machine: 'Atlas' })];
+    const view = buildLiveRouting(records, [], now);
+    expect(view.agents.map((a) => a.name)).toEqual(names);
+    expect(view.targets).toHaveLength(6);
+    const topology = buildRoutingTopology(records, [], now);
+    expect(topology.clients.map((node) => [node.name, node.count])).toEqual(names.map((n, i) => [n, i ? 1 : 2]));
+    expect([topology.requests, topology.attempts, topology.failures]).toEqual([6, 7, 0]);
+    expect(topology.models.map((m) => m.count)).toEqual([6]);
+    expect(topology.hidden.client).toBe(0);
+    const routes = groupRoutingRoutes([...machines, retry]);
+    expect(new Set(routes.map((r) => r.key)).size).toBe(5);
+    expect(routes.find((r) => r.isRerouted)?.attempts.map((a) => a.targetId)).toEqual(['auth:first', 'auth:main']);
+    const html = render(view, records, true);
+    expect(html.match(/data-testid="routing-client"/g)).toHaveLength(5);
+    expect(html).not.toContain('Other client');
+    for (const machine of machines) {
+      const id = routingClientId(machine);
+      const route = routes.find((r) => r.clientId === id)!;
+      expect(topology.edges.some((edge) => edge.id === edgeIdOf(route.clientId, route.modelId))).toBe(true);
+      expect(lanesSvg(html)).toContain(`data-from="${encoded(id)}"`);
+      expect(html).toContain(`>${machine.routing_machine}<`);
+    }
+    for (const width of [390, 480, 960]) {
+      const { cardHeight, planeHeight, pitch } = routingMetrics(width);
+      const ids = topology.clients.map((node) => node.id);
+      const layout = computeRoutingLayout({
+        width, columns: { client: ids, model: ['model:model-a'], target: ['auth:main'] },
+        links: topology.edges.map(({ from, to }) => [from, to]),
+      });
+      const ys = ids.map((id) => layout.get(id)!.y);
+      expect(ys[0]).toBeGreaterThanOrEqual(0);
+      expect(ys[4] + cardHeight).toBeLessThanOrEqual(planeHeight);
+      ys.slice(1).forEach((y, i) => expect(y - ys[i]).toBeGreaterThanOrEqual(pitch));
+    }
+  });
+
+  it('prioritizes mapped machines while preserving the four-node caps for apps, models and targets', () => {
+    const apps = ['other', 'codex', 'claude-code', 'gemini-cli', 'opencode'].map((client_agent, i) =>
+      request(`app-${i}`, { client_agent, model: `m-${i}`, auth_index: `a-${i}` }));
+    expect(buildRoutingTopology(apps, [], now).clients).toHaveLength(4);
+    const machines = apps.map((r, i) => ({ ...r, row_id: `row-${i}`, routing_machine: `Desk-${i}` }));
+    const mixed = buildRoutingTopology([...apps, ...machines], [], now);
+    expect(mixed.clients.map((node) => node.name).sort()).toEqual(machines.map((r) => r.routing_machine));
+    expect(mixed.hidden).toEqual({ client: 5, model: 1, target: 1 });
+  });
+
   it('draws three columns (client, model, credential) with neutral S-curve lanes and no gateway hub', () => {
     const records = [
       request('r1', { client_agent: 'claude-code', model: 'claude-sonnet-4-6', provider: 'claude', auth_index: 'auth-c' }),

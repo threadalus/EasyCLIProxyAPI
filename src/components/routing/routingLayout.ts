@@ -9,7 +9,7 @@ const [MAX_CARD_WIDTH, PAD_Y, CLIENT_FAN, TARGET_FAN, CLIENT_LEAN, TARGET_LEAN, 
 export const planeInsetFor = (width: number): number => (width < COMPACT_MAP_WIDTH ? 8 : width < 760 ? 16 : 28);
 
 export interface RoutingMetrics {
-  isCompact: boolean; cardWidth: number; cardHeight: number; tile: number;
+  isCompact: boolean; cardWidth: number; machineWidth: number; cardHeight: number; tile: number;
   pitch: number; planeHeight: number; columnX: Record<RoutingColumn, number>;
 }
 export interface RoutingLayoutInput { width: number; columns: Record<RoutingColumn, readonly string[]>; links: ReadonlyArray<readonly [string, string]> }
@@ -25,6 +25,7 @@ export function routingMetrics(width: number): RoutingMetrics {
   const step = (usable - cardWidth) / 2;
   return {
     isCompact, cardWidth, cardHeight, tile: cardHeight - 8, pitch,
+    machineWidth: isCompact ? Math.max(cardWidth, Math.min(112, Math.floor(step) - 24)) : cardWidth,
     planeHeight: Math.round(OUTER_SPAN_ROWS * pitch + cardHeight + 2 * PAD_Y),
     columnX: { client: inset, model: inset + Math.max(0, step), target: inset + Math.max(0, 2 * step) },
   };
@@ -132,8 +133,8 @@ export function linkCurve(from: Point, to: Point): string {
   const dx = (to.x - from.x) * 0.5;
   return `M ${from.x.toFixed(1)} ${from.y.toFixed(1)} C ${(from.x + dx).toFixed(1)} ${from.y.toFixed(1)}, ${(to.x - dx).toFixed(1)} ${to.y.toFixed(1)}, ${to.x.toFixed(1)} ${to.y.toFixed(1)}`;
 }
-export const laneBetween = (from: Point, to: Point, m: RoutingMetrics): string =>
-  linkCurve({ x: from.x + m.cardWidth, y: from.y + m.cardHeight / 2 }, { x: to.x, y: to.y + m.cardHeight / 2 });
+export const laneBetween = (from: Point, to: Point, m: RoutingMetrics, sourceWidth = m.cardWidth): string =>
+  linkCurve({ x: from.x + sourceWidth, y: from.y + m.cardHeight / 2 }, { x: to.x, y: to.y + m.cardHeight / 2 });
 
 export function easingOf(easing: string): (progress: number) => number {
   const values = easing.match(/-?\d*\.?\d+/g)?.map(Number);

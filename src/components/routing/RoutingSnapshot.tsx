@@ -1,6 +1,7 @@
 import { useMemo, type ReactNode } from 'react';
 import { Pause, Play } from 'lucide-react';
 import { useI18n } from '../../i18n';
+import { usePrivacyMode } from '../../privacy';
 import type { UsageRecord } from '../../services/usage';
 import { topologyFromLiveView, type buildLiveRouting } from '../../services/usageRouting';
 import type { RoutingDisplay, RoutingFocus } from '../../services/usageRoutingView';
@@ -33,7 +34,8 @@ export function RoutingSnapshot({
   onDisplayChange?: (display: RoutingDisplay) => void;
 }) {
   const { t, formatNumber } = useI18n();
-  const topology = useMemo(() => topologyFromLiveView(view, now), [view, now]);
+  const [privacy] = usePrivacyMode();
+  const topology = useMemo(() => topologyFromLiveView(view, now, privacy), [view, now, privacy]);
   const isLive = !paused && !error;
   const isEmpty = !loading && topology.requests === 0;
 
@@ -64,7 +66,7 @@ export function RoutingSnapshot({
             title={paused ? t('routing.pausedEmpty') : error ? t('routing.unavailable') : t('ui.liveRouting.emptyTitle')}>
             {paused || error ? null : t('ui.liveRouting.emptyHint')}
           </EmptyState>
-        ) : <RoutingMap view={view} topology={topology} packets={packets} now={now} paused={paused} display={display} error={error} />}
+        ) : <RoutingMap key={String(privacy)} view={view} topology={topology} packets={packets} now={now} paused={paused} display={display} error={error} />}
       </div>
     </section>
   );

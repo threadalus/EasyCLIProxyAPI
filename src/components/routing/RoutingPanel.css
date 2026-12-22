@@ -79,11 +79,17 @@
 .live-routing-cooldown-pip { width: 6px; height: 6px; flex: none; border-radius: var(--radius-full); background: var(--color-warning); }
 .live-routing-row-failures { flex: none; color: var(--color-danger-text); font-weight: 500; }
 .live-routing-quiet { justify-content: center; min-height: 320px; }
+@container routingmap (width < 640px) {
+  .live-routing-node.live-routing-machine { grid-template-columns: minmax(0, 1fr); padding-inline: 8px; }
+  .live-routing-machine .live-routing-tile { display: none; }
+}
 @container routingmap (width < 480px) {
   .live-routing-quiet { min-height: 272px; }
 }
 .live-routing-plane-compact .live-routing-node { grid-template-columns: var(--tile-size); padding: 4px; }
-.live-routing-plane-compact .live-routing-row-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.live-routing-plane-compact .live-routing-node:not(.live-routing-machine) .live-routing-row-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.live-routing-plane-compact .live-routing-machine { grid-template-columns: minmax(0, 1fr); width: var(--machine-width); text-align: center; }
+.live-routing-plane-compact .live-routing-machine .live-routing-row-meta { display: none; }
 .live-routing-corner-mark {
   position: absolute; top: 2px; right: 2px; box-sizing: border-box; width: 9px; height: 9px; border-radius: var(--radius-full);
   box-shadow: 0 0 0 2px var(--card-surface); pointer-events: none;

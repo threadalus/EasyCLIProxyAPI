@@ -1,5 +1,7 @@
 use std::time::Duration;
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, time::timeout};
+use rustls::pki_types::ServerName;
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, net::TcpStream, time::timeout};
+use tokio_rustls::{client::TlsStream, TlsConnector};
 
 const USAGE_CHANNEL: &str = "usage";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,16 +49,16 @@ impl ReadBuf {
     }
 }
 
-pub(super) struct UsageSubscription { stream: TcpStream, read_buf: ReadBuf }
+pub(super) struct UsageSubscription<S = TcpStream> {
+    stream: S,
+    read_buf: ReadBuf,
+    // A batch deadline can cancel next_message after we consumed part of a frame.
+    parser: Option<StreamParser>,
+}
 
 impl UsageSubscription {
     pub(super) async fn connect(port: u16, management_key: &str) -> Result<Self, String> {
-        let mut sub = Self::connect_authenticated(port, management_key).await?;
-        sub.send_command(&["SUBSCRIBE", USAGE_CHANNEL]).await?;
-        if !is_subscription_ack(&sub.read_frame().await?) {
-            return Err("CPA did not confirm the usage subscription".to_string());
-        }
-        Ok(sub)
+        Self::connect_authenticated(port, management_key).await?.subscribe().await
     }
 
     async fn connect_authenticated(port: u16, management_key: &str) -> Result<Self, String> {
@@ -64,7 +66,38 @@ impl UsageSubscription {
         let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&address)).await
             .map_err(|_| format!("Timed out connecting to CPA usage subscription: {address}"))?
             .map_err(|e| format!("Failed to connect to CPA usage subscription {address}: {e}"))?;
-        let mut sub = Self { stream, read_buf: ReadBuf::default() };
+        Self::authenticate(stream, management_key).await
+    }
+}
+
+pub(super) type TlsSubscription = UsageSubscription<TlsStream<TcpStream>>;
+
+impl TlsSubscription {
+    pub(super) async fn connect_tls(host: &str, port: u16, key: &str, tls: &TlsConnector) -> Result<Self, String> {
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| "Invalid CPA subscription host")?;
+        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await
+            .map_err(|_| "CPA subscription connection timed out")?
+            .map_err(|_| "Cannot connect to CPA usage subscription")?;
+        let stream = timeout(IO_TIMEOUT, tls.connect(name, tcp)).await
+            .map_err(|_| "CPA subscription TLS handshake timed out")?
+            .map_err(|_| "CPA subscription TLS verification failed")?;
+        // A remote RESP error may echo credentials or payloads. Keep it out of the status.
+        let sub = Self::authenticate(stream, key).await.map_err(|_| "CPA subscription authentication failed")?;
+        sub.subscribe().await.map_err(|_| "CPA did not confirm the usage subscription".into())
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> UsageSubscription<S> {
+    async fn subscribe(mut self) -> Result<Self, String> {
+        self.send_command(&["SUBSCRIBE", USAGE_CHANNEL]).await?;
+        if !is_subscription_ack(&self.read_frame().await?) {
+            return Err("CPA did not confirm the usage subscription".to_string());
+        }
+        Ok(self)
+    }
+
+    async fn authenticate(stream: S, management_key: &str) -> Result<Self, String> {
+        let mut sub = Self { stream, read_buf: ReadBuf::default(), parser: None };
         sub.send_command(&["AUTH", management_key]).await?;
         match sub.read_frame().await? {
             RespValue::Simple(v) if v.eq_ignore_ascii_case("OK") => Ok(sub),
@@ -86,7 +119,10 @@ impl UsageSubscription {
         for p in parts {
             cmd.extend_from_slice(format!("${}\r\n{p}\r\n", p.len()).as_bytes());
         }
-        timeout(IO_TIMEOUT, self.stream.write_all(&cmd)).await
+        timeout(IO_TIMEOUT, async {
+            self.stream.write_all(&cmd).await?;
+            self.stream.flush().await
+        }).await
             .map_err(|_| "Timed out writing CPA usage subscription command".to_string())?
             .map_err(|e| format!("Failed to write CPA usage subscription command: {e}"))
     }
@@ -94,9 +130,12 @@ impl UsageSubscription {
     async fn read_frame(&mut self) -> Result<RespValue, String> { self.read_frame_with_limits(SUBSCRIPTION_LIMITS).await }
 
     async fn read_frame_with_limits(&mut self, limits: RespLimits) -> Result<RespValue, String> {
-        let mut parser = StreamParser::new(limits);
+        let parser = self.parser.get_or_insert_with(|| StreamParser::new(limits));
         loop {
-            if let Some(v) = parser.step(&mut self.read_buf)? { return Ok(v); }
+            if let Some(v) = parser.step(&mut self.read_buf)? {
+                self.parser = None;
+                return Ok(v);
+            }
             if parser.frame_bytes.saturating_add(self.read_buf.available().len()) >= limits.max_frame_bytes {
                 return Err("CPA usage RESP response exceeds the size limit".to_string());
             }

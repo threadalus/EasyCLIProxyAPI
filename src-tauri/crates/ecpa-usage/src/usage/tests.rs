@@ -198,7 +198,7 @@ pub(super) fn sample_record(id: &str, timestamp: &str, model: &str) -> UsageReco
         source: "source".into(), source_display: String::new(), auth_index: "auth".into(),
         failed: false, canceled: false, failure_status: 0, failure_body: String::new(),
         provider: "openai".into(), api_group_key: "hash".into(), model: model.into(), response_model: String::new(),
-        cost: None, alias: String::new(), client_ip: None, x_forwarded_for: None, user_agent: None,
+        cost: None, alias: String::new(), client_ip: None, x_forwarded_for: None, user_agent: None, routing_machine: None,
         reasoning_effort: "high".into(), service_tier: String::new(), response_service_tier: String::new(),
         executor_type: String::new(), endpoint: "POST /v1/responses".into(), auth_type: "oauth".into(),
         api_key_hash: "hash".into(), api_key_display: "12••••".into(), api_key_remark: "Built-in key".into(),
@@ -285,6 +285,33 @@ async fn redis_usage_queue_and_subscription_behavior() {
     assert!(batch.received_any && !batch.cancelled && batch.disconnect_error.is_some());
     assert_eq!((batch.messages.len(), batch.messages[0].as_str(), batch.messages[4].as_str()), (5, "{\"request_id\":\"burst-0\"}", "{\"request_id\":\"burst-4\"}"));
     sub_server.await.unwrap();
+}
+
+#[tokio::test]
+async fn subscription_keeps_partial_frames_across_batch_deadlines() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (resume, ready) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.read_exact(&mut [0; 26]).await.unwrap();
+        stream.write_all(b"+OK\r\n").await.unwrap();
+        stream.read_exact(&mut [0; 30]).await.unwrap();
+        stream.write_all(concat!(
+            "*3\r\n$9\r\nsubscribe\r\n$5\r\nusage\r\n:1\r\n",
+            "*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$3\r\none\r\n",
+            "*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$3\r\nt"
+        ).as_bytes()).await.unwrap();
+        ready.await.unwrap();
+        stream.write_all(b"wo\r\n").await.unwrap();
+    });
+    let mut sub = UsageSubscription::connect(port, "secret").await.unwrap();
+    let batch = receive_subscription_batch(&mut sub, &CancellationToken::new(), Duration::from_secs(2), Duration::from_millis(20), 100).await;
+    assert_eq!(batch.messages, ["one"]);
+    resume.send(()).unwrap();
+    assert_eq!(sub.next_message().await.unwrap(), "two");
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -380,6 +407,157 @@ fn collector_state_idle_poll_and_export_validation() {
     assert!(write_usage_events_export(&dir.path().join("missing/usage.csv").to_string_lossy(), "id").is_err());
 }
 
+#[test]
+fn external_subscription_is_per_instance_and_rejects_invalid_markers() {
+    use crate::remote_cpa::Target;
+    let dir = TempDir::new("subscription-config");
+    let first = Target::new("https://example.test:9443/one", "fixture").unwrap();
+    let second = Target::new("https://example.test:9443/two", "other").unwrap();
+    let root = database_root(dir.path().into(), Some(&first));
+    fs::create_dir_all(&root).unwrap();
+    let marker = root.join("routing-subscription-port");
+    for value in ["", "8317", "0", "+8318", "8318\n8318", "other.test:8318", "https://other.test:8318"] {
+        fs::write(&marker, value).unwrap();
+        assert!(ExternalUsageSource::selected(&root, &first).is_err());
+    }
+    fs::write(&marker, "8318\n").unwrap();
+    assert!(matches!(ExternalUsageSource::selected(&root, &first).unwrap(),
+        ExternalUsageSource::Subscription { host: "example.test", port: 8318, .. }));
+    assert!(matches!(ExternalUsageSource::selected(&database_root(dir.path().into(), Some(&second)), &second).unwrap(),
+        ExternalUsageSource::Queue(_)));
+    let insecure = Target::new("http://127.0.0.1", "fixture").unwrap();
+    assert!(ExternalUsageSource::selected(&root, &insecure).is_err());
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(ExternalUsageSource::selected(&root, &first).is_err());
+    #[cfg(unix)] {
+        fs::remove_dir(&marker).unwrap();
+        std::os::unix::fs::symlink("missing", &marker).unwrap();
+        assert!(ExternalUsageSource::selected(&root, &first).is_err());
+    }
+}
+
+#[tokio::test]
+async fn external_subscription_retries_tls_without_pulling_and_cancels_handshake() {
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    let db = TestUsageDb::temp("subscription-retry");
+    let management = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = crate::remote_cpa::Target::new(&format!("https://{}", management.local_addr().unwrap()), "fixture").unwrap();
+    fs::write(db.root().join("routing-subscription-port"), "8318").unwrap();
+    let mut source = ExternalUsageSource::selected(db.root(), &target).unwrap();
+    let ExternalUsageSource::Subscription { port, .. } = &mut source else { panic!() };
+    *port = listener.local_addr().unwrap().port();
+    let app = crate::runtime::AppHandle::mock();
+    app.manage(UsageCollectorState::default());
+    let token = CancellationToken::new();
+    let run = run_external_collector(&app, db.root(), source, token.clone(), async || Ok(true));
+    let fixture = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 0x16); // TLS handshake, never plaintext AUTH.
+        let disconnected = Instant::now();
+        drop(stream);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(disconnected.elapsed() >= Duration::from_secs(1));
+        assert_eq!(stream.read_u8().await.unwrap(), 0x16);
+        assert_eq!(app.state::<UsageCollectorState>().status().unwrap().state, "error");
+        token.cancel();
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+    };
+    tokio::select! {
+        _ = management.accept() => panic!("unexpected HTTP pull"),
+        result = timeout(Duration::from_secs(5), async { tokio::join!(run, fixture) }) => { result.unwrap(); }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires openssl; run explicitly on loopback"]
+async fn external_subscription_verifies_tls_and_saves_live_events_without_pulls() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, time::timeout};
+    let dir = TempDir::new("subscription-tls");
+    let output = std::process::Command::new("openssl").current_dir(dir.path()).args([
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", "fixture.key",
+    ]).output().unwrap();
+    assert!(output.status.success());
+    let cert = CertificateDer::from_pem_slice(&output.stdout).unwrap();
+    let key = PrivateKeyDer::from_pem_file(dir.path().join("fixture.key")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let server = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert], key).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server));
+    let client = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let trusted = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client));
+
+    let management = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = crate::remote_cpa::Target::new(&format!("https://{}/selected", management.local_addr().unwrap()), "fixture").unwrap();
+    let root = database_root(dir.path().into(), Some(&target));
+    initialize_usage_storage_at(&root).unwrap();
+    fs::write(root.join("routing-subscription-port"), "8318\n").unwrap();
+    fs::write(root.join("routing-machines.json"), r#"{"192.0.2.1":"Desk"}"#).unwrap();
+    let mut source = ExternalUsageSource::selected(&root, &target).unwrap();
+    let ExternalUsageSource::Subscription { port, tls, .. } = &mut source else { panic!() };
+    *port = listener.local_addr().unwrap().port();
+    for (name, connector) in [("127.0.0.1", &*tls), ("localhost", &trusted)] {
+        let client = resp::TlsSubscription::connect_tls(name, *port, "fixture", connector);
+        let server = async { acceptor.accept(listener.accept().await.unwrap().0).await };
+        let (client, server) = timeout(Duration::from_secs(3), async { tokio::join!(client, server) }).await.unwrap();
+        assert!(client.is_err() && server.is_err(), "untrusted certificate or wrong hostname accepted");
+    }
+    *tls = trusted;
+
+    USAGE_TARGET.scope(Some(target.clone()), async {
+        let app = crate::runtime::AppHandle::mock();
+        app.manage(UsageCollectorState::default());
+        let mut events = app.subscribe_events();
+        let token = CancellationToken::new();
+        let run = run_external_collector(&app, &root, source, token.clone(), async || Ok(true));
+        let fixture = async {
+            let mut socket = acceptor.accept(listener.accept().await.unwrap().0).await.unwrap();
+            let mut auth = [0; 27];
+            socket.read_exact(&mut auth).await.unwrap();
+            assert_eq!(&auth, b"*2\r\n$4\r\nAUTH\r\n$7\r\nfixture\r\n");
+            socket.write_all(b"+OK\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+            let mut command = [0; 30];
+            socket.read_exact(&mut command).await.unwrap();
+            assert_eq!(&command, b"*2\r\n$9\r\nSUBSCRIBE\r\n$5\r\nusage\r\n");
+            socket.write_all(b"*3\r\n$9\r\nsubscribe\r\n$5\r\nusage\r\n:1\r\n").await.unwrap();
+            for id in 0..101 {
+                let message = json!({"request_id":format!("live-{id}"), "model":"fixture", "tokens":{"total_tokens":7},
+                    "client_ip":"127.0.0.1", "x_forwarded_for":"192.0.2.1", "user_agent":"claude-cli/2.1.0"}).to_string();
+                socket.write_all(format!("*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n${}\r\n{message}\r\n", message.len()).as_bytes()).await.unwrap();
+            }
+            socket.write_all(b"-ERR fixture-private-message\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+            assert_eq!(events.recv().await.unwrap().event, USAGE_UPDATED_EVENT);
+            assert_eq!(events.recv().await.unwrap().event, USAGE_UPDATED_EVENT);
+            let state = app.state::<UsageCollectorState>().status().unwrap();
+            assert_eq!((state.total_records, state.state.as_str()), (101, "error"));
+            assert!(!state.message.contains("fixture"));
+            assert!(state.last_collected_at.is_some());
+            token.cancel();
+        };
+        tokio::select! {
+            _ = management.accept() => panic!("unexpected HTTP pull"),
+            result = timeout(Duration::from_secs(5), async { tokio::join!(run, fixture) }) => { result.unwrap(); }
+        }
+        let conn = open_usage_database_at(&root).unwrap();
+        let query = UsageQuery { live_routing: true, page_size: Some(200), ..Default::default() };
+        let page = load_usage_events(&conn, &query, &GuiConfigFile::default()).unwrap();
+        assert_eq!(page.items.len(), 101);
+        for (id, row) in page.items.into_iter().rev().enumerate() {
+            assert_eq!(row.id, format!("live-{id}"));
+            assert_eq!((row.tokens.total_tokens, row.collector_source.as_str()), (7, "redis_subscribe:usage"));
+            assert_eq!(row.routing_machine.as_deref(), Some("Desk"));
+            let view = serde_json::to_string(&row).unwrap();
+            assert!(!view.contains("192.0.2.") && !view.contains("127.0.0.") && !view.contains("claude-cli"));
+        }
+    }).await;
+}
+
 #[tokio::test]
 async fn selected_instance_pulls_into_its_own_persistent_database() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -402,10 +580,12 @@ async fn selected_instance_pulls_into_its_own_persistent_database() {
         }
     });
     let (first, second) = (crate::remote_cpa::Target::new(&format!("{origin}/first"), "key-first").unwrap(), crate::remote_cpa::Target::new(&format!("{origin}/second"), "key-second").unwrap());
+    let app = crate::runtime::AppHandle::mock();
+    app.manage(UsageCollectorState::default());
     for inst in [&first, &second, &first] {
         let root = database_root(base.clone(), Some(inst));
         initialize_usage_storage_at(&root).unwrap();
-        collect_external_batch(&root, inst, &gui).await.unwrap();
+        ExternalUsageSource::selected(&root, inst).unwrap().collect(&app, &root, &gui, &CancellationToken::new()).await.unwrap();
     }
     fixture.await.unwrap();
     {
@@ -746,6 +926,61 @@ fn masking_upstreams_keys_sources_and_notes() {
     fb.source = "retired-client-key".into(); fb.api_key_hash = hash_text(&fb.source); fb.auth_index.clear(); fb.provider = "codex".into();
     adb.insert(&[fb]);
     assert_eq!(load_usage_events_with_notes(adb.conn(), &q, &empty_cfg, &shared).unwrap().items.iter().find(|e| e.source == "retired-client-key").unwrap().source_display, "codex");
+}
+
+#[test]
+fn live_routing_machine_is_private_and_scoped_to_the_external_usage_database() {
+    let dir = TempDir::new("routing-machine");
+    let target = crate::remote_cpa::Target::new("https://example.test/first", "test").unwrap();
+    let root = database_root(dir.path().into(), Some(&target));
+    initialize_usage_storage_at(&root).unwrap();
+    let mut conn = open_usage_database_at(&root).unwrap();
+    let path = root.join("routing-machines.json");
+    let record = norm(json!({
+        "request_id": "r1", "model": "shared", "timestamp": "2026-11-19T08:00:00Z",
+        "client_ip": "127.0.0.1", "x_forwarded_for": "192.0.2.2, 192.0.2.1",
+        "user_agent": "claude-cli/2.1.0", "routing_machine": "Injected"
+    }));
+    insert_usage_records(&mut conn, &[record]).unwrap();
+    let read = |external, live| USAGE_TARGET.sync_scope(external, || {
+        let query = serde_json::from_value(json!({"live_routing": live})).unwrap();
+        let page = load_usage_events(&conn, &query, &GuiConfigFile::default()).unwrap();
+        let row = serde_json::to_value(&page.items[0]).unwrap();
+        assert_eq!(row["client_agent"], "claude-code");
+        for key in ["user_agent", "client_ip", "x_forwarded_for"] { assert!(row.get(key).is_none()); }
+        for value in ["192.0.2.", "127.0.0.", "claude-cli", "Injected"] { assert!(!row.to_string().contains(value)); }
+        row
+    });
+    let live = || read(Some(target.clone()), true);
+    assert!(live().get("routing_machine").is_none());
+    for invalid in ["{", "[]", r#"{"192.0.2.1":33}"#, r#"{"bad-ip":"Desk"}"#] {
+        fs::write(&path, invalid).unwrap();
+        assert!(live().get("routing_machine").is_none());
+    }
+    for alias in ["", "192.0.2.1", "::1", "hidden\nname", "<script>", "too-long-to-be-a-short-machine-label"] {
+        fs::write(&path, json!({"192.0.2.1":alias}).to_string()).unwrap();
+        assert!(live().get("routing_machine").is_none());
+    }
+    fs::write(&path, r#"{"192.0.2.1":"Desk-1","192.0.2.2":"Earlier"}"#).unwrap();
+    assert!(read(None, true).get("routing_machine").is_none());
+    let other = crate::remote_cpa::Target::new("https://example.test/second", "test").unwrap();
+    assert!(read(Some(other), true).get("routing_machine").is_none());
+    assert!(read(Some(target.clone()), false).get("routing_machine").is_none());
+    assert_eq!(live()["routing_machine"], "Desk-1");
+    let imported: UsageRecord = serde_json::from_value(live()).unwrap();
+    assert!(serde_json::to_value(imported).unwrap().get("routing_machine").is_none());
+
+    for (peer, forwarded, expected) in [
+        ("::1", "192.0.2.2", Some("Earlier")),
+        ("192.0.2.3", "192.0.2.1", None),
+        ("127.0.0.1", "192.0.2.1, 192.0.2.3", None),
+        ("127.0.0.1", "192.0.2.1, invalid", None),
+        ("127.0.0.1", "192.0.2.1,", None),
+        ("127.0.0.1", "", None),
+    ] {
+        conn.execute("UPDATE usage_events SET client_ip=?1, x_forwarded_for=?2", params![peer, forwarded]).unwrap();
+        assert_eq!(live()["routing_machine"].as_str(), expected);
+    }
 }
 
 #[test]
